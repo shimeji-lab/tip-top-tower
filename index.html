@@ -5,9 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#141932">
 <title>Tip Top Tower</title>
-<link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png?v=1.1.2">
-<link rel="apple-touch-icon" href="icons/apple-touch-icon.png?v=1.1.2">
-<link rel="manifest" href="manifest.webmanifest?v=1.1.2">
+<link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png?v=1.1.3">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png?v=1.1.3">
+<link rel="manifest" href="manifest.webmanifest?v=1.1.3">
 <meta name="apple-mobile-web-app-title" content="Tip Top Tower">
 <meta name="description" content="ブロックを積んで、空のてっぺんへ。スマホで遊べる3Dブロック積みミニゲーム">
 <style>
@@ -156,13 +156,13 @@ button:focus-visible,canvas:focus-visible{outline:3px solid #a7f5ff;outline-offs
 </main>
 <script>
 (()=>{'use strict';
-const VERSION='v1.1.2';
+const VERSION='v1.1.3';
 /* ===== 外部コードレビュー（v0.14.0 が対象、2026-10-20）への回答 =====
   ① メニュー中に RESTART を押すとゲームが始まる → 対応（v0.17.0）。state==='ready'（メニュー中）は無視する。
   ② 半透明のもの（雲・枠・おばけ・粒）の後ろが抜けて見える → 対応（v0.17.0）。不透明なものを描いた後、
      半透明のものだけ gl.depthMask(false)（奥行きを書き込まない）で2回目に描く。
   ③ 毎フレームの巨大な配列・Float32Array の作り直し → 一部対応（v0.17.0）。Float32Array は使い回し、
-     画面より下（カメラより16以上下）の階は描かない。faces 配列そのものの作り直しは残している
+     画面より下（カメラより16以上下）の階は描かない。faces 配列そのものの作り直しは v1.1.3 で解消（下の行の心配も不要に）
      （今の段数・窓の数では問題が出ていないため。100段超えでカクつくようなら作り置き方式に変える）。
   ④ ふくらむブロックが前のブロックの中心のまま太くなり、土台からはみ出すことがある → 仕様どおり（変更なし）。
      端に寄ったまま太くなるのも遊びの面白さとして残す。
@@ -359,25 +359,36 @@ let theme=THEMES[0];
 // ステージ：ステージごとに決まったテーマ（ステージ1＝練習はパステル）。エンドレス：遊ぶたびにランダム
 const themeForStage=i=>{const names=CHAPTER_THEMES[Math.floor(i/10)]||[],list=THEMES.filter(t=>names.includes(t.name));return list.length?list[i%list.length]:THEMES[1+((i*7+3)%(THEMES.length-1))]};
 function pickTheme(preview){if(preview)return THEMES[0];if(isStage())return themeForStage(stageIdx);return THEMES[Math.floor(Math.random()*THEMES.length)]}
-const rgb=hex=>[1,3,5].map(i=>parseInt(hex.slice(i,i+2),16)/255);
+const rgbMemo=new Map();// 同じ色の文字列を何度も数字に直さない（返した配列は書き換えないこと）
+const rgb=hex=>{let c=rgbMemo.get(hex);if(!c){if(rgbMemo.size>500)rgbMemo.clear();c=[1,3,5].map(i=>parseInt(hex.slice(i,i+2),16)/255);rgbMemo.set(hex,c)}return c};
 const mixHex=(a,b,t)=>{const A=rgb(a),B=rgb(b);return '#'+A.map((v,i)=>Math.round(255*(v+(B[i]-v)*t)).toString(16).padStart(2,'0')).join('')};
-let faces=[],edges=[],facesT=[],edgesT=[],boxRecords=[],transBoxes=[],transNow=false;
+// 頂点の入れ物：a＝Float32Array、n＝使っている数。足りなくなったら2倍に広げる
+const vbuf=()=>({a:new Float32Array(1<<14),n:0}),room=(B,k)=>{if(B.n+k>B.a.length){const a=new Float32Array(Math.max(B.a.length*2,B.n+k));a.set(B.a);B.a=a}return B.a};
+const faces=vbuf(),edges=vbuf(),facesT=vbuf(),edgesT=vbuf();let boxRecords=[],transBoxes=[],transNow=false;
 // 箱の6面：[頂点の番号, 明るさ, 外向きの向き]（向きは、半透明の箱で「カメラから見える面」を選ぶのに使う）
 const FACE_DEFS=[[[4,5,6,7],.88,[0,0,1]],[[1,0,3,2],.65,[0,0,-1]],[[0,4,7,3],.73,[-1,0,0]],[[5,1,2,6],.97,[1,0,0]],[[3,7,6,2],1.22,[0,1,0]],[[0,1,5,4],.50,[0,-1,0]]];
+// 箱の8つの角が、どちら側（0＝小さい方、1＝大きい方）か。TRI＝四角を三角2つに分ける順番
+const CX=[0,1,1,0,0,1,1,0],CY=[0,0,1,1,0,0,1,1],CZ=[0,0,0,0,1,1,1,1],TRI=[0,1,2,0,2,3],BX=[0,0],BY=[0,0],BZ=[0,0],SEE=[];
+// 箱の12本の辺：[角, 角, その辺を持つ面2つ]
+const EDGE_DEFS=[[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]].map(([a,b])=>[a,b,...FACE_DEFS.flatMap(([ind],k)=>ind.includes(a)&&ind.includes(b)?[k]:[])]);
 let eyeNow=[0,10,10];
 function box(x,y,z,w,h,d,color,alpha=1,drawEdges=true){if(w<=.003||h<=.003||d<=.003)return;
  if(!gl){boxRecords.push({x,y,z,w,h,d,color,alpha,drawEdges});return}// R05：2Dの代わり描画では記録だけ（頂点は作らない）
  if(alpha<1&&!transNow){transBoxes.push([x,y,z,w,h,d,color,alpha,drawEdges]);return}// R06：半透明はあとで遠い順に描く
  const F=alpha<1?facesT:faces,E=alpha<1?edgesT:edges;
- const X0=x-w/2,X1=x+w/2,Y0=y-h/2,Y1=y+h/2,Z0=z-d/2,Z1=z+d/2;
- const p=[[X0,Y0,Z0],[X1,Y0,Z0],[X1,Y1,Z0],[X0,Y1,Z0],[X0,Y0,Z1],[X1,Y0,Z1],[X1,Y1,Z1],[X0,Y1,Z1]];
- const col=rgb(color),fdefs=FACE_DEFS,see=alpha<1?FACE_DEFS.map(([,,n])=>n[0]*(eyeNow[0]-x)+n[1]*(eyeNow[1]-y)+n[2]*(eyeNow[2]-z)>(n[0]?w:n[1]?h:d)/2):null;
- fdefs.forEach(([ind,shade],k)=>{if(see&&!see[k])return;for(const i of [0,1,2,0,2,3]){F.push(...p[ind[i]],...col.map(c=>Math.min(1,c*shade)),alpha)}});
- if(drawEdges){const pairs=[[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]];for(const [a,b]of pairs){if(see&&!fdefs.some(([ind],k)=>see[k]&&ind.includes(a)&&ind.includes(b)))continue;const ec=theme.edge;E.push(...p[a],...ec,alpha*theme.edgeA,...p[b],...ec,alpha*theme.edgeA)}}
-}
-// レビュー③：描画用の Float32Array は毎フレーム作らず使い回す（足りないときだけ1.5倍に広げる）
-let f32=new Float32Array(1<<16);
-function drawBuffer(buffer,items,mode){if(!items.length)return;if(f32.length<items.length)f32=new Float32Array(Math.ceil(items.length*1.5));f32.set(items);gl.bindBuffer(gl.ARRAY_BUFFER,buffer);gl.bufferData(gl.ARRAY_BUFFER,f32.subarray(0,items.length),gl.DYNAMIC_DRAW);gl.vertexAttribPointer(aPosition,3,gl.FLOAT,false,28,0);gl.vertexAttribPointer(aColor,4,gl.FLOAT,false,28,12);gl.enableVertexAttribArray(aPosition);gl.enableVertexAttribArray(aColor);gl.drawArrays(mode,0,items.length/7)}
+ BX[0]=x-w/2;BX[1]=x+w/2;BY[0]=y-h/2;BY[1]=y+h/2;BZ[0]=z-d/2;BZ[1]=z+d/2;
+ const col=rgb(color),all=alpha>=1;let a=room(F,252),n=F.n;
+ for(let k=0;k<6;k++){const f=FACE_DEFS[k],m=f[2];
+  if(!all&&!(SEE[k]=m[0]*(eyeNow[0]-x)+m[1]*(eyeNow[1]-y)+m[2]*(eyeNow[2]-z)>(m[0]?w:m[1]?h:d)/2))continue;
+  const ind=f[0],s=f[1],r=Math.min(1,col[0]*s),g=Math.min(1,col[1]*s),b=Math.min(1,col[2]*s);
+  for(let t=0;t<6;t++){const v=ind[TRI[t]];a[n]=BX[CX[v]];a[n+1]=BY[CY[v]];a[n+2]=BZ[CZ[v]];a[n+3]=r;a[n+4]=g;a[n+5]=b;a[n+6]=alpha;n+=7}}
+ F.n=n;if(!drawEdges)return;
+ a=room(E,168);n=E.n;const ec=theme.edge,ea=alpha*theme.edgeA;
+ for(let k=0;k<12;k++){const q=EDGE_DEFS[k];if(!all&&!SEE[q[2]]&&!SEE[q[3]])continue;
+  for(let t=0;t<2;t++){const v=q[t];a[n]=BX[CX[v]];a[n+1]=BY[CY[v]];a[n+2]=BZ[CZ[v]];a[n+3]=ec[0];a[n+4]=ec[1];a[n+5]=ec[2];a[n+6]=ea;n+=7}}
+ E.n=n}
+// v1.1.3：頂点は箱を作るときに直接 Float32Array へ書く（前は普通の配列に積んでから写していた）
+function drawBuffer(buffer,B,mode){if(!B.n)return;gl.bindBuffer(gl.ARRAY_BUFFER,buffer);gl.bufferData(gl.ARRAY_BUFFER,B.a.subarray(0,B.n),gl.DYNAMIC_DRAW);gl.vertexAttribPointer(aPosition,3,gl.FLOAT,false,28,0);gl.vertexAttribPointer(aColor,4,gl.FLOAT,false,28,12);gl.enableVertexAttribArray(aPosition);gl.enableVertexAttribArray(aColor);gl.drawArrays(mode,0,B.n/7)}
 const read=(k,d)=>{try{const v=localStorage.getItem(k);return v===null?d:v}catch{return d}};const write=(k,v)=>{try{localStorage.setItem(k,String(v))}catch{}};
 let best=Math.max(0,Number(read('pittariTower3D.best',read('pittariTower3D.v03.best',0)))||0),bestHeight=Math.max(0,Number(read('pittariTower3D.bestHeight',0))||0);
 let soundOn=read('pittariTower3D.sound','on')==='on',audio=null;
@@ -556,6 +567,7 @@ function pickQuote(reason,h){const left=isStage()?goalFloors(stageIdx)-h:99;
  return drawQuote(Math.random()<.5?key:'any')}
 // ===== 更新履歴（遊ぶ人向けに短く。くわしい開発の記録は まとめ.md） =====
 const CHANGELOG=[
+ ['v1.1.3','2026-12-25','動作を軽くした（見た目と遊びごこちは同じ）'],
  ['v1.1.2','2026-10-23','上のロゴをタイトル画面と同じブロック文字に'],
  ['v1.1.1','2026-10-23','ステージ選択がすぐ出るように。章の見出しの位置を調整'],
  ['v1.1.0','2026-10-23','第4章 ヨーロッパ編（ステージ31〜40）と、新しい仕掛け「フェイント」'],
@@ -727,7 +739,7 @@ function windows(b,eye){const a=Math.min(1,(clock-b.born)*2.5);if(a<=0)return;
  for(const s of [1,-1]){
   const fz=b.z+s*(b.d/2+t/2);if(s*(eye[2]-fz)>0)for(let i=0;i<nx;i++)box(b.x-b.w/2+b.w*(i+.5)/nx,b.y,fz,sx,wh,t,col,a,false);
   const fx_=b.x+s*(b.w/2+t/2);if(s*(eye[0]-fx_)>0)for(let i=0;i<nz;i++)box(fx_,b.y,b.z-b.d/2+b.d*(i+.5)/nz,t,wh,sz,col,a,false)}}
-function render(){faces.length=0;edges.length=0;facesT.length=0;edgesT.length=0;boxRecords.length=0;transBoxes.length=0;// R15：配列は作り直さず中身だけ空にする
+function render(){faces.n=edges.n=facesT.n=edgesT.n=0;boxRecords.length=0;transBoxes.length=0;// R15：配列は作り直さず中身だけ空にする
  // A perspective camera circles the tower: geometry really has depth, not 2D isometric sprites.
  const eye=[Math.sin(camAz)*camDist,camY+camLift+Math.sin(clock*48)*camShake*.35,Math.cos(camAz)*camDist];eyeNow=eye;// ロケットのときだけ少し揺れる
  // Floating island & base pedestal, both genuine 3D cuboids.
@@ -767,7 +779,7 @@ function render(){faces.length=0;edges.length=0;facesT.length=0;edgesT.length=0;
  gl.uniformMatrix4fv(uVP,false,vp);
  gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);gl.enable(gl.POLYGON_OFFSET_FILL);gl.polygonOffset(1,1);drawBuffer(faceBuffer,faces,gl.TRIANGLES);gl.disable(gl.POLYGON_OFFSET_FILL);drawBuffer(lineBuffer,edges,gl.LINES);
  // レビュー②：半透明のものは不透明なものの後に、奥行きを書き込まずに描く（後ろのブロックが抜けて見えないように）
- if(facesT.length||edgesT.length){gl.depthMask(false);gl.enable(gl.POLYGON_OFFSET_FILL);drawBuffer(faceBuffer,facesT,gl.TRIANGLES);gl.disable(gl.POLYGON_OFFSET_FILL);drawBuffer(lineBuffer,edgesT,gl.LINES);gl.depthMask(true)}}
+ if(facesT.n||edgesT.n){gl.depthMask(false);gl.enable(gl.POLYGON_OFFSET_FILL);drawBuffer(faceBuffer,facesT,gl.TRIANGLES);gl.disable(gl.POLYGON_OFFSET_FILL);drawBuffer(lineBuffer,edgesT,gl.LINES);gl.depthMask(true)}}
 function tick(t){// レビュー4回目 P1-02：画面（WebGL）が消えている間はゲームを止める。戻ったら時計を測り直す
  if(glLost){last=0;requestAnimationFrame(tick);return}
  const raw=last?(t-last)/1000:0,dt=Math.min(raw,.04),rdt=Math.min(raw,1);last=t;// R03・レビュー4回目 P1-01：動きは0.04秒で打ち切り、時間は実時間（1コマ1秒まで。画面を離れたときは last=0 で止まる）
